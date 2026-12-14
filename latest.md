@@ -1,121 +1,75 @@
-# Upstream review 2026-12-07
+# Upstream review 2026-12-14
 
-This review covers upstream `ef0cde9f..f607a44d`. It starts from the last report's `last_reviewed_upstream`, which is later than the ledger's reviewed-through `13f3bd0f`. The fork has no commits since 2026-11-12, so the fork side has not moved since the last report. The range has 18 PRs (48 commits, 9 of them merges). `git cherry` finds none of them already in the fork, and none is in the ledger. Verdicts: 4 take, 9 maybe, 6 skip. #585 is split: one commit is in Take, the rest in Skip. The most important item is #578: on Linux and macOS every link, image or file slk opens leaves a zombie `xdg-open`/`open` process until slk exits, because `launchOS` calls `cmd.Start()` and never `Wait()`. The fix is 8 lines and cherry-picks cleanly.
+This review covers upstream `f607a44d..a1882b6d`. It starts from the last report's `last_reviewed_upstream`, which is later than the ledger's reviewed-through `13f3bd0f`. The fork has no commits since the last report. The range holds 12 units: 10 merged PRs plus two direct commits (#605, #610), 32 commits in all. `git cherry` finds none of them already in the fork, and none is in the ledger. #597 and #610 are treated as one unit: #610 drops the index that #597 made redundant. Verdicts: 5 take, 3 maybe, 3 skip. The most important item is #592. With a large cache, a burst of concurrent SQLite readers can stall the UI in lock contention inside the pure-Go driver, and nothing in the fork bounds that pool. The fix is small, cherry-picks cleanly, and pairs naturally with #597/#610's thread index (23 s to 31 ms for `ListSubscribedThreads` on a 1 GB cache).
 
 ## Take
 
-- **[#578](https://github.com/gammons/slk/pull/578): reap external opener processes** (`8c967827`)
-  - What: `launchOS` (`cmd/slk/launch.go`) starts the opener, then calls `cmd.Wait()` in a goroutine.
-  - Why: the fork has the bug. Each `o`, image preview or `[File]` open leaves a defunct child for the whole session.
+- **[#592](https://github.com/gammons/slk/pull/592): cap the SQLite pool at 5 and truncate the WAL after checkpoints** (`a3e91729`, `d514dfda`)
+  - What: `cache.New` sets `SetMaxOpenConns(5)` for disk databases (`:memory:` stays at 1) and adds `journal_size_limit(64 MiB)` to `dsnPragmas`.
+  - Why: the fork has the same unbounded pool (`internal/cache/db.go:37`, `:61`). The upstream profile shows nine threads spinning on modernc.org/libc's process-wide mutex under `walFindFrame` until the UI froze, and a 172 MB `-wal` file left beside a 50 MB database. SQLite already serialises writers, so the cap only queues readers.
   - Conflict: none.
-  - Cherry-pick: clean; builds. No test; none is needed for a reap.
+  - Cherry-pick: clean.
+  - AGENTS.md fit: the tests have no waits. The comments say "Five matches internal/matrix/db.go"; the fork has no Matrix engine, so drop that reference.
 
-- **[#570](https://github.com/gammons/slk/pull/570): search mentions by name and handle, and keep the picker current** (`56ab3e78`)
-  - What: `(*App).publishMentionUsers` hands both composers a fresh candidate list whenever the name map changes, including on every late `UserResolvedMsg`. Each entry also carries the Slack handle, from a new `(*cache.DB).UserIDHandles` sent on `WorkspaceReadyMsg`/`WorkspaceSwitchedMsg`.
-  - Why: the fork has the bug. `SetUserNames` (`internal/ui/app.go:3389`) builds the `@` list once, and the `UserResolvedMsg` arm never updates `compose.SetUsers`. So an author whose name resolves after the workspace snapshot shows in the pane but cannot be `@`-mentioned until a workspace switch. Matching by handle is a smaller gain, but it comes with the same list. The handle query spans every workspace for Grid's sake; on a non-Grid setup that is harmless.
-  - Conflict: medium (`AGENTS.md`, `cmd/slk/main.go`, `internal/ui/app.go`, `internal/ui/msgs.go`).
-  - Cherry-pick: conflicts in those four files. AGENTS.md fit:
-    - `SetUsers` drops the fork's `mentionList` through `mentionDataChanged` and bumps `mentionGen`. Publishing on every `UserResolvedMsg` therefore rebuilds the sorted list and invalidates the draft preview's cache each time. Check that a burst of resolutions does not make typing slow, or publish only when a name actually changed.
-    - Add the table row.
+- **[#597](https://github.com/gammons/slk/pull/597) + [#610](https://github.com/gammons/slk/commit/a1882b6d): index messages by (channel_id, thread_ts, is_deleted, ts) and drop the old thread index** (`9bb37063`, `a1882b6d`)
+  - What: #597 adds `idx_messages_thread_ts` and hoists the `ListSubscribedThreads` query into `listSubscribedThreadsSQL`, so a test can check with `EXPLAIN QUERY PLAN` that all three per-thread subqueries use the index. #610 removes `idx_messages_thread (thread_ts, channel_id)`, which the new index makes redundant, and runs `DROP INDEX IF EXISTS` after the schema block.
+  - Why: the fork runs the same query (`internal/cache/threads.go:34`) with only `idx_messages_channel` to reach the rows, which means a full channel walk per subscribed thread. Upstream measured 23 s of CPU per call at 1,000 subscriptions on a 1 GB cache, cut to 31 ms. Take both together: one index fewer to maintain on every insert.
+  - Conflict: low (`internal/cache/db_test.go`).
+  - Cherry-pick: #597 clean. #610 on top conflicts only in `db_test.go`, where its two schema tests append to a file that differs at the end. Keep both sides.
+  - AGENTS.md fit: the query-plan test is a good check. The migration tests open the database twice and need no waits.
 
-- **[#576](https://github.com/gammons/slk/pull/576): render table blocks in place and keep the text after them** (`918051ae`)
-  - What:
-    - Adds `blocks.TableBlock`, parsed from slack-go's `*slack.TableBlock` (present in the fork's v0.23.0), with cells as plain text and per-column alignment.
-    - Tables are drawn as a code block through a new `Context.RenderCode`.
-    - The body takes only the leading run of rich_text and table blocks (`blockkit.BodyBlocks`). Any later rich_text or table is drawn in place through `Context.RenderBody`, so the blocks keep their order. `MessageLinks` follows the same split.
-  - Why: today the fork draws a table block as the unsupported marker (`render.go:98`). Slack produces table blocks from any `markdown` block that contains a Markdown table, which is common from AI and reporting apps. The block-order fix also stops rich_text after a section from being pulled above it. This is a correctness fix for content that apps send now, but it is large: about 1,150 lines, roughly half of them tests.
-  - Conflict: high, in the renderer the fork has reworked:
-    - `internal/ui/messages/render.go`
-    - `render_message.go`
-    - `blockkit/render.go`
-    - AGENTS.md
-  - Cherry-pick: conflicts in those four files. `renderCodeBlock` is extracted from the code-fence path that the fork's tab-indented code fix (`aad09fb3`) also touched. AGENTS.md fit:
-    - `TableToText`, `RichTextToPlain` and `BodyBlocks` are pure; add rapid properties, not only examples. For example: every cell's text appears in the output, every line is exactly `width` wide, and every block is drawn exactly once whatever the block order.
-    - `RendersBody` must still agree with `appendBlock` (the comment at `render.go:45` asks for that).
-    - Keep the fork's `MessageLinks` attachment scan from #336.
+- **[#595](https://github.com/gammons/slk/pull/595): keep whole characters in workspace initials** (`689bb3ed`)
+  - What: `WorkspaceInitials` slices by runes instead of bytes. Upstream's rail tile also drops its padding when the initials are wider than two columns.
+  - Why: the fork has the byte-slicing bug (`internal/ui/workspace/model.go:228`). A Japanese, Korean or Cyrillic workspace name shows U+FFFD in the rail and the window title.
+  - Conflict: medium (`internal/ui/workspace/model.go`). The fork's rail `View` differs from upstream's: it has no marker slots and appends a presence dot after the initials. Take the `WorkspaceInitials` hunk as is, and redo the width guard against the fork's tile (`model.go:174-193`). Check that `日本` plus the dot still fits the rail without wrapping, since a wrap would break `ClickAt`'s row math.
+  - Cherry-pick: conflicts in `model.go`. The test file applies.
+  - AGENTS.md fit:
+    - `WorkspaceInitials` is pure, so give it a rapid property over `proptest.PlainText`: the result is valid UTF-8, has at most two grapheme clusters, and is never empty.
+    - Runes still split a ZWJ or flag emoji (`👩‍💻 Team` gives a lone `👩`). Segmenting by grapheme with the existing `entrylist` helpers is the fork's rule. Gate the emoji's width as the #301 rows say.
 
-- **[#585](https://github.com/gammons/slk/pull/585): `c3176961` only: cancel an in-flight DM open when the new-message picker opens**
-  - What: `EnterNewMessageMsg` sets `newMessageCancelled` and calls `abandonMsgPrefill()` when `openingConversation()` is true.
-  - Why: in the fork, `/msg @x` followed quickly by Ctrl+N lets the `/msg` reply close the picker and leaves `ModeNewMessage` with no picker drawn. The rest of the PR is in Skip.
-  - Conflict: low.
-  - Cherry-pick: `reducer_new_message.go` applies cleanly and builds. Its test is in `internal_links_test.go`, which the fork does not have, and it is driven by `DMLinkURL`. Rewrite it over `msgSlashApp(t)`: run `/msg`, send `EnterNewMessageMsg`, then deliver the late `NewMessageOpenedMsg`, with no waits.
+- **[#596](https://github.com/gammons/slk/pull/596): ctrl+y opens the theme picker on the applied theme** (`bf25fbd4`)
+  - What: adds `themeswitcher.Model.Highlight(name)` (case-insensitive, and it leaves the selection alone for an unknown name). ctrl+y calls it with `styles.CurrentTheme()`.
+  - Why: today ctrl+y opens on the first row, so Enter at once switches to whichever theme sorts first. This is a three-line fix with an obvious payoff.
+  - Conflict: low (`internal/ui/mode_normal.go`, import and context only; the ctrl+y arm is at `:277` in the fork).
+  - Cherry-pick: conflicts in `mode_normal.go` only, and the fix is a one-line hand merge. The `themeswitcher` hunk and both tests apply.
+
+- **[#605](https://github.com/gammons/slk/commit/c7de5003): say in the help that uppercase marks persist** (`c7de5003`)
+  - What: the `m` binding's help text becomes "set mark (A-Z persist; sidebar: conversation)".
+  - Why: the fork has the same two tiers (`internal/ui/marks.go:28`: A-Z always persist), and the `?` overlay does not say so.
+  - Conflict: low (`internal/ui/keys.go:131`). The fork's text is "set mark" and its help overlay is grouped.
+  - Cherry-pick: conflicts. Make it a hand edit, for example "set mark (A-Z persist)". If `persist_all` is on, lowercase marks persist too, so the wording should not suggest that they never do.
 
 ## Maybe
 
-- **[#566](https://github.com/gammons/slk/pull/566): refresh stale user and bot identities** (`9ae12fb0`)
-  - What: adds `[cache] identity_ttl_days` (default 7). `users.updated_at` is stamped on upsert. A cached user or bot past the TTL is refetched on next sight (`userResolver.CheckFresh`, memoized in `freshUntil`). `avatar.Cache` gains per-user current-URL tracking and `Refresh`, so a new avatar replaces the old one.
-  - Judgement: renames and new avatars never show in the fork today, which is a real staleness bug. It costs about 725 lines, a new config key, background `users.info` traffic and a substantial rework of `avatar.Cache`. It also builds on #533's `botInfo`/`BotAuthorID`, which the fork has not taken yet (the last report's Take). Take #533 first if you want this.
-  - Conflict: high:
-    - `cmd/slk/user_resolver.go`
-    - `users.go`
-    - `history.go`
-    - `rtm_handler.go`
-    - `internal/avatar/avatar.go`
-    - `internal/cache/users.go`
-    - config
-  - AGENTS.md fit: `identityFresh` with an injected `now` is good. Check its tests for real-time waits before taking it.
+- **[#562](https://github.com/gammons/slk/pull/562): keep cached history when Slack serves none** (`8e623b0c`)
+  - What: when `conversations.history` returns an empty success but the cache has rows for the channel, `fetchChannelMessages` returns nil (keep the cache) and stamps `SetChannelSyncedAt`, so the channel is not refetched on every reopen.
+  - Judgement: this only matters on a workspace whose plan hides old history (free plan, 90 days). There, the fork today shows the cached messages for a moment and then blanks them. The trade-off upstream names: a channel whose every message really was deleted on Slack keeps its cached rows. Take it if any of your workspaces are on a free plan; otherwise it buys nothing.
+  - Conflict: low (`cmd/slk/history.go`, the code applies; `AGENTS.md` and `cmd/slk/history_test.go` conflict on context only).
+  - Cherry-pick: conflicts in `AGENTS.md` and `history_test.go`. The code is unchanged in the fork's `fetchChannelMessages` (`history.go:475` contract comment). AGENTS.md fit: the AGENTS row should go in the fork's table in its own wording. The new tests use no waits.
 
-- **[#572](https://github.com/gammons/slk/pull/572): render and open slack:// deep links** (`c761cb66`)
-  - What: `slackurl.ParseDeepLink`/`DecodeDeepLink` handle `<slack://user?team=…&amp;id=U…|@Name>` and `slack://channel?…`.
-    - The renderer draws the label as a mention.
-    - `o` offers the target.
-    - Plain-text paths keep the label.
-    - `slack://user` opens the profile dialog.
-  - Judgement: the read side is a real bug, since Jira and incident bots currently show raw `<slack://…>` tokens in the fork. Opening the profile dialog from a link is extra surface. The recommendation is to take the rendering and flatten parts (about 300 lines) and leave the profile routing. That routing is also what #585's `@mention` picker builds on.
-  - Conflict: medium:
-    - `internal/ui/app.go`
-    - `internal_links.go`
-    - `messages/render.go`
-    - `messages/links.go`
-    - `messages/flatten.go`
-    - `slackfmt`
-    - AGENTS.md
-  - AGENTS.md fit: `DecodeDeepLink` is a string transform, so add a Fuzz target.
-
-- **[#568](https://github.com/gammons/slk/pull/568): `/` filters the channel list when the sidebar has focus** (`1c7419cf`)
-  - What: a new `ModeSidebarFilter` (`mode_sidebar_filter.go`) filters the sidebar's rows in place.
-  - Judgement: this overlaps with Ctrl+K's channel finder. Decide whether `/` should mean something different with the sidebar focused; in the fork it is message search everywhere.
-  - Conflict: medium (`sidebar/model.go`, `view_sidebar.go`, `mode.go`, `keys.go`; the fork's Unreads section and narrow layout live in the sidebar).
-
-- **[#567](https://github.com/gammons/slk/pull/567): filter the link and file lists with `/`** (`7d29c992`)
-  - What: the `o`/file picker gets a `/` filter line.
-  - Judgement: useful on messages with many links, but small in practice.
-  - Conflict: high. It targets `internal/bubbles/linkpicker`, the move the fork declined (#434). It would have to be redone in `internal/ui/linkpicker`, and the goldens change.
-
-- **[#584](https://github.com/gammons/slk/pull/584): `B` opens the selected message in the browser** (`851eb270`, `510ca4fd`)
-  - What: `B` fetches the permalink (`selectedPermalink`, shared with `Y`) and hands it straight to the browser. The interactive hint becomes "B to open in Slack".
-  - Judgement: a way out for Block Kit selects, date pickers and overflow menus that slk cannot act on. It is a small new key, about 300 lines with tests. Check that `B` is free in the fork's keymap and grouped help.
-  - Conflict: low-medium (`app.go`, `content_pane.go`, `messages/ephemeral.go` `InteractiveHint`).
-
-- **[#573](https://github.com/gammons/slk/pull/573): `K` on a sidebar row shows profile or channel info** (`13dd2bf4`, `3a1ebf86`, `0dc5e672`, `794befb9`)
+- **[#579](https://github.com/gammons/slk/pull/579): copy message text, not image cells** (`2ad1face`)
   - What:
-    - With the sidebar focused, `K` opens the profile dialog for a DM.
-    - For a channel or group DM, it opens a confirm-prompt "info" box (type, members, created, topic, purpose), fetched through a new `ChannelService.Info`.
-  - Judgement: nice to have. It adds a port method and a `conversations.info` call for each use.
-  - Conflict: low-medium (`app.go`, `core/ports.go`, `bubbles/confirmprompt/view.go`).
+    - Mouse-selection copy starts at the entry's content column, skipping the avatar gutter (except on a narrow pane's continuation rows).
+    - Kitty placeholder cells (U+10EEEE plus diacritics) are blanked from the plain mirror.
+    - Emoji images are copied as `:shortcode:` or their glyph, through `entrylist.ImageTextSpan`, which `WrapRows` fills.
+  - Judgement: the fork has the bug. `entrylist.PlainLines` only strips ANSI, so a drag-copy over a row with an avatar or an image emoji pastes private-use characters and five leading spaces per line. But the patch is about 900 lines across 19 files and is built on upstream code the fork does not have: `internal/image/placeholders.go`, `internal/ui/messages/inline_sixel.go` and changes to `emoji/place.go`. It would be a port, not a pick. One option is to port the gutter skip and placeholder blanking first (the bulk of the junk) and leave the `:shortcode:` substitution for later.
+  - Conflict: high (`AGENTS.md`, `internal/emoji/place.go`, `internal/ui/messages/{model,render,render_message,wrap_rows}.go` and their tests; two files absent in the fork).
+  - Cherry-pick: conflicts in 11 files.
+  - AGENTS.md fit:
+    - `selectedRowText` and the blankers are pure, so they need properties. For example: the copy of a row never contains U+10EEEE, and it equals the plain text with image spans substituted.
+    - `entrylist`'s new `ContentCol` / `ImageText` fields belong in the entrylist row of the shared-code table.
 
-- **[#591](https://github.com/gammons/slk/pull/591): complete `in:`/`from:`/`to:`/`with:` values in Ctrl+F search** (`bac113d6`, `841750c1`)
-  - What: `searchresults.Model` suggests channel and user names after a modifier. Esc hides the suggestions first.
-  - Judgement: useful if you use server search modifiers. It is about 390 lines.
-  - Conflict: low (`searchresults/model.go`, `mode_workspace_search.go`, `reducer_modal_click.go`).
-  - AGENTS.md fit: the value matching should use `text.Fold` and `text.Typed`.
-
-- **[#588](https://github.com/gammons/slk/pull/588): vi normal mode in the composer (`[compose] vim_mode`)** (`30a57d4f`..`0787e900`)
-  - What: a new `internal/ui/vimedit` package (about 1,350 lines of motions and operators) and a compose-normal mode, opt-in.
-  - Judgement: about 2,400 lines of new surface for an opt-in editor mode. The review commits already fixed a crash, which suggests more edge cases. The fork's composer keys (ctrl+e, ctrl+x, ctrl+u) and the external editor already cover long edits. Lean decline unless you want vi keys in the box.
-  - Conflict: medium (compose, the mode table, keys, help overlay).
-  - AGENTS.md fit: the motions are pure functions and need rapid properties.
-
-- **[#575](https://github.com/gammons/slk/pull/575): sort channels by recency, following Slack's `channel_sort` pref** (`95f3e552`)
-  - What: reads the `channel_sort` pref from boot. When it is "recent", the sidebar sorts channels by last activity. Adds a config override.
-  - Judgement: unlike the declined #354, this follows Slack's own setting instead of replacing it. Take it only if your Slack is set to recency sorting.
-  - Conflict: medium (`sidebar/model.go` `sortFilteredIdx`, `internal/slack/boot`, config, goldens).
+- **[#598](https://github.com/gammons/slk/pull/598): `>` quotes the selected message into the composer** (`91e7631b`..`a39c5174`)
+  - What: `>` in normal mode takes the selected message's `messages.EditSource` (falling back to a forward's shared text, then `MessageCopyText`), runs `MentionsForEdit`, and prefixes "> " to every line outside code fences (found the way the send parser finds them). It puts the result above the draft and enters insert mode. It refuses during an upload, past the composer's limit (new `compose.Model.Fits`), and when the composer is disabled.
+  - Judgement: a small new key, about 75 lines of code. It is well built on helpers the fork already has (`EditSource`, `mentionsForEdit`, `beginInsertMode`). Decide whether you want quote-reply, and whether `>` is the key for it (it is free in the fork's keymap).
+  - Conflict: medium (`internal/ui/keys.go`, `mode_normal.go`, `AGENTS.md`). The fork has no `app_home.go` and no `composeDisabled` or `vim.Reset` (#317 and #588 not taken), so drop those hunks and the `composeDisabled` guard.
+  - Cherry-pick: conflicts in `AGENTS.md`, `keys.go` and `mode_normal.go`. AGENTS.md fit:
+    - `quoteLines` is a pure string transform: add a rapid property over `proptest.ComposerText` that `mrkdwn.Convert(quoteLines(s))` puts every non-fence line in a quote and leaves fenced code byte-identical.
+    - A system notice or a placeholder should probably be refused through `noticeGuard` / `sendingGuard`, like the other message actions.
+    - Add the key to the grouped help overlay.
 
 ## Skip
 
-- **[#571](https://github.com/gammons/slk/pull/571): name group DMs by display name across workspaces** (`9235d53c`): only matters on Enterprise Grid, where a user's row is cached under another workspace. Declined for the same reason as #444 and #416.
-- **[#581](https://github.com/gammons/slk/pull/581): custom emoji reactions as sixel images** (`f6dab0b0`): depends on upstream's inline-sixel emoji pipeline (#523, `resolveInlineEmojiSixel`), which the fork does not have.
-- **[#574](https://github.com/gammons/slk/pull/574): Drafts in the Switch Channel picker** (`5c189147`): the fork has no Drafts view.
-- **[#583](https://github.com/gammons/slk/pull/583): wrap thread and draft previews onto multiple lines** (`ecc31d67`..`0d756fad`): about 1,700 lines built on upstream's `draftsview` and a new `cardlist`. This is a product change to the Threads cards, not a fix.
-- **[#585](https://github.com/gammons/slk/pull/585), rest: `@user` mentions in the `o` picker open the DM** (`63b16930`, `d2756ad7`, `a0ad8147`): needs #572's `slack://` link routing. Reconsider it after #572 if that is taken.
-- **[#590](https://github.com/gammons/slk/pull/590): Matrix backend (`slk --matrix`)** (`3df233af`..`b393c1b5`): about 7,600 lines and new dependencies (gomuks, zerolog) for a second chat engine.
+- **[#602](https://github.com/gammons/slk/pull/602): Windows on Arm Slack desktop config path** (`f39c4056`, `c8f5e009`): Windows only, like the declined #443.
+- **[#603](https://github.com/gammons/slk/pull/603): Windows Arm in the goreleaser matrix** (`18476f6a`): upstream's release config.
+- **[#607](https://github.com/gammons/slk/pull/607): `core.Services` bundle for the Matrix engine** (`016027dd`, `6581bc71`): only serves upstream's Matrix backend (#590, skipped last week).
